@@ -69,4 +69,4 @@ AI_PROVIDER=ollama AI_MODEL=qwen3:0.6b ./gradlew test
 ## Known limits
 
 - The starter templates still pin older runtimes. These projects use AWS 1.20.0, Google 1.20.0 and Azure 1.2.0.
-- Nothing here has been deployed to a real cloud account by the author of this repo's tests. The tests drive each runtime's own runner.
+- Not yet deployed to real cloud accounts. The tests drive each runtime's own runner.
