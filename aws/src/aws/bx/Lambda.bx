@@ -1,0 +1,31 @@
+/**
+ * AWS flavored default handler.
+ *
+ * It overrides the shared Lambda.bx (which just 404s) so the same function can also serve
+ * non-HTTP triggers: an EventBridge schedule and S3 object events. HTTP traffic is routed to
+ * handlers/ by the runtime before it ever gets here.
+ */
+class {
+
+	function run( event, context, response ){
+		var http = new models.Http()
+
+		if ( http.isHttpEvent( event ) ) {
+			throw( type = "NotFound", message = "No such route" )
+		}
+
+		// S3 notifications: { Records: [ { eventSource: "aws:s3", ... } ] }
+		var records = http.pick( event, "Records", [] )
+		if ( isArray( records ) && records.len() && http.pick( records[ 1 ], "eventSource" ) == "aws:s3" ) {
+			return new triggers.Uploads().run( event )
+		}
+
+		// EventBridge schedule: { source: "aws.events", "detail-type": "Scheduled Event", ... }
+		if ( http.pick( event, "source" ) == "aws.events" ) {
+			return new triggers.Nightly().run( event )
+		}
+
+		throw( type = "BadRequest", message = "Unsupported event" )
+	}
+
+}

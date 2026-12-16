@@ -1,0 +1,83 @@
+/**
+ * Orders REST handler.
+ *
+ * The runtime routes every path that starts with /orders here (longest prefix wins),
+ * so /orders, /orders/42 and /orders/42/summary all land in run().
+ * We read the rest of the path ourselves.
+ */
+class {
+
+	property name="http"      default="";
+	property name="service"   default="";
+	property name="validator" default="";
+
+	function init(){
+		variables.http      = new models.Http()
+		variables.service   = new models.OrderService()
+		variables.validator = new models.Validator()
+		return this
+	}
+
+	function run( event, context, response ){
+		var method   = variables.http.getMethod( event )
+		var segments = variables.http.getPath( event ).listToArray( "/" ).slice( 2 ) // drop "orders"
+		var id       = segments.len() ? segments[ 1 ] : ""
+
+		if ( id.len() && !isNumeric( id ) ) {
+			throw( type = "BadRequest", message = "Order id must be a number" )
+		}
+
+		// /orders
+		if ( !id.len() ) {
+			if ( method == "GET" ) {
+				return variables.service.list(
+					variables.http.getQuery( event, "status" ),
+					variables.http.getQuery( event, "limit", 20 ),
+					variables.http.getQuery( event, "offset", 0 )
+				)
+			}
+			if ( method == "POST" ) {
+				var payload = variables.http.getJsonBody( event )
+				variables.validator.assertValid( payload )
+				response.statusCode = 201
+				return variables.service.create( payload )
+			}
+			return methodNotAllowed( response, "GET, POST" )
+		}
+
+		// /orders/{id}
+		if ( segments.len() == 1 ) {
+			switch ( method ) {
+				case "GET":
+					return variables.service.get( id )
+				case "PUT":
+					var payload = variables.http.getJsonBody( event )
+					variables.validator.assertValid( payload )
+					return variables.service.update( id, payload )
+				case "DELETE":
+					variables.service.delete( id )
+					response.statusCode = 204
+					return ""
+				default:
+					return methodNotAllowed( response, "GET, PUT, DELETE" )
+			}
+		}
+
+		// /orders/{id}/summary
+		if ( segments.len() == 2 && segments[ 2 ] == "summary" ) {
+			if ( method != "GET" ) {
+				return methodNotAllowed( response, "GET" )
+			}
+			return new models.OrderSummary().summarize( variables.service.get( id ) )
+		}
+
+		throw( type = "NotFound", message = "No such route: #variables.http.getPath( event )#" )
+	}
+
+	private function methodNotAllowed( response, allowed ){
+		response.statusCode = 405
+		response.headers[ "allow" ] = allowed
+		return { "error" : "method_not_allowed", "message" : "Allowed: #allowed#" }
+	}
+
+}

@@ -1,0 +1,106 @@
+/**
+ * Orders API: shared by AWS Lambda, Azure Functions and Google Cloud Functions.
+ *
+ * This file never changes between clouds. Everything cloud specific lives in the starter shell.
+ *
+ * Config (all optional, sensible defaults for local runs and tests):
+ * - API_KEY       : the value callers send in the x-api-key header (default: dev-key)
+ * - DB_DRIVER     : derby (default) or postgresql, mysql, etc, if the matching bx-module is installed
+ * - DB_URL        : JDBC connection string (default: in-memory Derby)
+ * - DB_USER / DB_PASSWORD
+ */
+class {
+
+	this.name = "Orders-API"
+
+	this.mappings[ "/models" ] = getDirectoryFromPath( getCurrentTemplatePath() ) & "models"
+
+	this.datasources[ "orders" ] = {
+		driver           : getSystemSetting( "DB_DRIVER", "derby" ),
+		connectionString : getSystemSetting( "DB_URL", "jdbc:derby:memory:orders;create=true" ),
+		username         : getSystemSetting( "DB_USER", "" ),
+		password         : getSystemSetting( "DB_PASSWORD", "" )
+	}
+	this.datasource = "orders"
+
+	/**
+	 * Cold start: make sure the schema exists. Idempotent.
+	 */
+	boolean function onApplicationStart(){
+		new models.Schema().ensure()
+		return true
+	}
+
+	/**
+	 * Runs before every handler. Auth lives here, once, for every route.
+	 */
+	boolean function onRequestStart( target, event, context, response ){
+		request.requestId = new models.Http().getRequestId( event )
+
+		// Events from queues, buckets and schedulers are not HTTP and carry no API key
+		if ( !new models.Http().isHttpEvent( event ) ) {
+			return true
+		}
+
+		// Health checks are public
+		if ( new models.Http().getPath( event ).reFindNoCase( "^/health/?$" ) ) {
+			return true
+		}
+
+		var provided = new models.Http().getHeader( event, "x-api-key" )
+		if ( provided != getSystemSetting( "API_KEY", "dev-key" ) ) {
+			throw( type = "Unauthorized", message = "Missing or invalid x-api-key header" )
+		}
+		return true
+	}
+
+	/**
+	 * Runs after every handler. Stamp the request id on every response.
+	 */
+	function onRequestEnd( target, event, context, response ){
+		response.headers[ "x-request-id" ] = request.requestId ?: ""
+		response.headers[ "content-type" ] = "application/json"
+	}
+
+	/**
+	 * One place maps exceptions to the JSON error envelope.
+	 */
+	function onError( exception, eventName, event, context, response ){
+		var status = 500
+		var body   = { "error" : "internal_error", "message" : "Something went wrong" }
+
+		switch ( exception.type ) {
+			case "Unauthorized":
+				status = 401
+				body   = { "error" : "unauthorized", "message" : exception.message }
+				break
+			case "NotFound":
+				status = 404
+				body   = { "error" : "not_found", "message" : exception.message }
+				break
+			case "BadRequest":
+				status = 400
+				body   = { "error" : "bad_request", "message" : exception.message }
+				break
+			case "ValidationFailed":
+				status = 400
+				body   = {
+					"error"  : "validation_failed",
+					"fields" : jsonDeserialize( exception.detail )
+				}
+				break
+			default:
+				writeLog( type = "error", text = "#exception.type#: #exception.message#" )
+		}
+
+		// Opt-in only (DEBUG_ERRORS=true) so production never leaks internals
+		if ( status == 500 && getSystemSetting( "DEBUG_ERRORS", "" ) == "true" ) {
+			body[ "debug" ] = exception.message & " [" & exception.type & "]"
+		}
+		response.statusCode = status
+		response.body       = body
+		response.headers[ "x-request-id" ] = request.requestId ?: ""
+		response.headers[ "content-type" ]  = "application/json"
+	}
+
+}

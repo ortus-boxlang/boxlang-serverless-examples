@@ -1,0 +1,33 @@
+{
+	"name": "My Google Cloud Function",
+	"author": "You",
+	"homepage": "https://github.com/ortus-boxlang/my-google-cloud-function",
+	"documentation": "https://github.com/ortus-boxlang/my-google-cloud-function",
+	"repository": {
+		"type": "git",
+		"URL": "https://github.com/ortus-boxlang/my-google-cloud-function"
+	},
+	"bugs": "https://github.com/ortus-boxlang/my-google-cloud-function/issues",
+	"shortDescription": "Module template for BoxLang Google Cloud Functions",
+	"type": "projects",
+	"keywords": [
+		"boxlang",
+		"google cloud function"
+	],
+	"private": false,
+	"devDependencies": {
+		"commandbox-cfformat": "*",
+		"commandbox-boxlang": "*",
+		"testbox": "*"
+	},
+	"ignore": [
+		"**/.*",
+		"settings.gradle",
+		"gradlew.bat",
+		"gradlew",
+		"build.gradle",
+		"/src/**",
+		"gradle/**"
+	],
+	"scripts": {}
+}

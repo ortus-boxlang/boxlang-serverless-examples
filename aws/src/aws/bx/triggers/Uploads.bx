@@ -1,0 +1,21 @@
+/**
+ * S3 object events: read what happened without downloading anything.
+ * Real keys arrive URL encoded (spaces become +), so decode them.
+ */
+class {
+
+	function run( event ){
+		var files = event.Records
+			.filter( ( r ) => ( r.eventName ?: "" ).startsWith( "ObjectCreated" ) )
+			.map( ( r ) => {
+				return {
+					"bucket" : r.s3.bucket.name,
+					"key"    : urlDecode( r.s3.object.key ),
+					"size"   : r.s3.object.size ?: 0,
+					"event"  : r.eventName
+				}
+			} )
+		return { "processed" : files.len(), "files" : files }
+	}
+
+}

@@ -1,0 +1,10 @@
+/**
+ * Public health check, skipped by the auth check in Application.bx.
+ */
+class {
+
+	function run( event, context, response ){
+		return { "status" : "ok" }
+	}
+
+}

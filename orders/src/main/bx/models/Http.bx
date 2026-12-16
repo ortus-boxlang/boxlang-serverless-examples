@@ -1,0 +1,78 @@
+/**
+ * Tiny helpers to read the normalized event. The event has the same shape on AWS, Azure and Google.
+ */
+class {
+
+	/**
+	 * Safe lookup that works on BoxLang structs and the Java maps the cloud runtimes hand us.
+	 * Safe navigation (?.) guards null objects, it does not guard a missing key in a Java map.
+	 */
+	any function pick( any source, string key, any defaultValue = "" ){
+		return ( isStruct( source ) && source.containsKey( key ) ) ? source[ key ] : defaultValue
+	}
+
+	/**
+	 * True when the event came from an HTTP front door (API Gateway, Function URL, Azure, Google).
+	 * Events from EventBridge, S3, SQS and friends have none of these keys. Those can only be sent by
+	 * principals IAM already authorized, so they skip the API key check.
+	 */
+	boolean function isHttpEvent( event ){
+		return event.containsKey( "httpMethod" )
+			|| event.containsKey( "method" )
+			|| event.containsKey( "path" )
+			|| event.containsKey( "rawPath" )
+			|| isStruct( pick( pick( event, "requestContext" ), "http" ) )
+	}
+
+	string function getPath( event ){
+		var http = pick( pick( event, "requestContext" ), "http" )
+		return pick( event, "path", pick( event, "rawPath", pick( http, "path", "/" ) ) )
+	}
+
+	string function getMethod( event ){
+		var http = pick( pick( event, "requestContext" ), "http" )
+		return pick( event, "httpMethod", pick( event, "method", pick( http, "method", "GET" ) ) ).ucase()
+	}
+
+	string function getRequestId( event ){
+		var id = pick( pick( event, "requestContext" ), "requestId" )
+		return id.len() ? id : createUUID()
+	}
+
+	string function getQuery( event, required string name, string defaultValue = "" ){
+		return pick( pick( event, "queryStringParameters" ), name, defaultValue )
+	}
+
+	string function getHeader( event, name ){
+		var headers = pick( event, "headers", {} )
+		for ( var key in headers ) {
+			if ( key.lcase() == name.lcase() ) {
+				return headers[ key ]
+			}
+		}
+		return ""
+	}
+
+	/**
+	 * Parse the JSON body, or throw a 400 if it is missing or malformed.
+	 */
+	struct function getJsonBody( event ){
+		var raw = pick( event, "body" )
+		if ( isStruct( raw ) ) {
+			return raw
+		}
+		if ( !raw.len() ) {
+			throw( type = "BadRequest", message = "A JSON body is required" )
+		}
+		try {
+			var parsed = jsonDeserialize( raw )
+		} catch ( any e ) {
+			throw( type = "BadRequest", message = "Body is not valid JSON" )
+		}
+		if ( !isStruct( parsed ) ) {
+			throw( type = "BadRequest", message = "Body must be a JSON object" )
+		}
+		return parsed
+	}
+
+}

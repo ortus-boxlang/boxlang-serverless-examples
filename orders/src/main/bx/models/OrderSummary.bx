@@ -1,0 +1,58 @@
+/**
+ * One sentence AI summary of an order, using bx-ai.
+ *
+ * Provider is chosen by environment, so the same code runs everywhere:
+ * - AI_PROVIDER=mock    (default) offline and deterministic, what the tests use
+ * - AI_PROVIDER=ollama  a local model, for example AI_MODEL=qwen3:0.6b and OLLAMA_URL=http://localhost:11434
+ * - AI_PROVIDER=openai, claude, gemini ... plus the key in AI_API_KEY
+ */
+class {
+
+	struct function summarize( required struct order ){
+		var provider = getSystemSetting( "AI_PROVIDER", "mock" )
+		var options  = { "provider" : provider, "timeout" : 60 }
+		var params   = {}
+
+		switch ( provider ) {
+			case "mock":
+				options[ "providerOptions" ] = {
+					"responses" : [ getSystemSetting( "AI_MOCK_RESPONSE", "Mock summary: a new order that is ready to review." ) ]
+				}
+				break
+			case "ollama":
+				options[ "baseUrl" ] = getSystemSetting( "OLLAMA_URL", "http://localhost:11434" )
+				params[ "model" ]    = getSystemSetting( "AI_MODEL", "qwen3:0.6b" )
+				break
+			default:
+				var key = getSystemSetting( "AI_API_KEY", "" )
+				if ( key.len() ) {
+					options[ "apiKey" ] = key
+				}
+				var model = getSystemSetting( "AI_MODEL", "" )
+				if ( model.len() ) {
+					params[ "model" ] = model
+				}
+		}
+
+		var text = aiChat( buildPrompt( order ), params, options )
+
+		return { "id" : order.id, "summary" : clean( text ), "provider" : provider }
+	}
+
+	string function buildPrompt( required struct order ){
+		var lines = order.items.map( ( i ) => "#i.qty# x #i.sku# at #i.price#" ).toList( "; " )
+		return "Summarize this order in one short sentence for a support agent. Reply with the sentence only.
+Customer: #order.customer#
+Status: #order.status#
+Items: #lines#
+Total: #order.total#"
+	}
+
+	/**
+	 * Small models love to think out loud. Strip <think> blocks and trim.
+	 */
+	private string function clean( required string text ){
+		return text.reReplaceNoCase( "<think>.*?</think>", "", "all" ).trim()
+	}
+
+}

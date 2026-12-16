@@ -1,0 +1,57 @@
+/**
+ * Validates an order payload. Pure logic, no database, trivial to unit test.
+ */
+class {
+
+	static {
+		STATUSES = [ "new", "paid", "shipped", "cancelled" ]
+	}
+
+	/**
+	 * @return A struct of field name => message. Empty when the payload is valid.
+	 */
+	struct function validate( required struct order ){
+		var errors = {}
+
+		if ( !len( order.customer ?: "" ) ) {
+			errors[ "customer" ] = "is required"
+		}
+
+		if ( !reFindNoCase( "^[^@\s]+@[^@\s]+\.[^@\s]+$", order.email ?: "" ) ) {
+			errors[ "email" ] = "must be a valid email"
+		}
+
+		if ( order.keyExists( "status" ) && !static.STATUSES.contains( order.status ) ) {
+			errors[ "status" ] = "must be one of " & static.STATUSES.toList( ", " )
+		}
+
+		if ( !isArray( order.items ?: "" ) || !order.items.len() ) {
+			errors[ "items" ] = "must contain at least one item"
+		} else {
+			order.items.each( ( item, i ) => {
+				if ( !isStruct( item ) || !len( item.sku ?: "" ) ) {
+					errors[ "items[#i#].sku" ] = "is required"
+				}
+				if ( !isStruct( item ) || !isNumeric( item.qty ?: "" ) || item.qty < 1 || item.qty != int( item.qty ) ) {
+					errors[ "items[#i#].qty" ] = "must be a whole number >= 1"
+				}
+				if ( !isStruct( item ) || !isNumeric( item.price ?: "" ) || item.price < 0 ) {
+					errors[ "items[#i#].price" ] = "must be a number >= 0"
+				}
+			} )
+		}
+
+		return errors
+	}
+
+	/**
+	 * Validate or throw the ValidationFailed exception the global onError turns into a 400.
+	 */
+	void function assertValid( required struct order ){
+		var errors = validate( order )
+		if ( errors.count() ) {
+			throw( type = "ValidationFailed", message = "Validation failed", detail = jsonSerialize( errors ) )
+		}
+	}
+
+}

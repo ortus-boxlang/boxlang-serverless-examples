@@ -1,0 +1,124 @@
+/**
+ * Order persistence. Plain SQL through queryExecute, parameterized everywhere.
+ */
+class {
+
+	struct function list( string status = "", numeric limit = 20, numeric offset = 0 ){
+		var where  = ""
+		var params = []
+		if ( status.len() ) {
+			where = "WHERE status = ?"
+			params.append( { value : status, sqltype : "varchar" } )
+		}
+
+		var total = queryExecute( "SELECT COUNT(*) AS c FROM orders #where#", params ).c[ 1 ]
+
+		var rows = queryExecute(
+			"SELECT id FROM orders #where# ORDER BY id OFFSET #int( offset )# ROWS FETCH NEXT #int( limit )# ROWS ONLY",
+			params
+		)
+
+		return {
+			"data"   : rows.reduce( ( all, row ) => all.append( get( row.id ) ), [] ),
+			"total"  : total,
+			"limit"  : int( limit ),
+			"offset" : int( offset )
+		}
+	}
+
+	struct function get( required numeric id ){
+		var q = queryExecute( "SELECT * FROM orders WHERE id = ?", [ id ] )
+		if ( !q.recordCount ) {
+			throw( type = "NotFound", message = "Order #id# not found" )
+		}
+		var items = queryExecute( "SELECT sku, qty, price FROM order_items WHERE order_id = ? ORDER BY id", [ id ] )
+		return {
+			"id"        : q.id[ 1 ],
+			"customer"  : q.customer[ 1 ],
+			"email"     : q.email[ 1 ],
+			"status"    : q.status[ 1 ],
+			"total"     : q.total_amount[ 1 ],
+			"items"     : items.reduce( ( all, i ) => all.append( { "sku" : i.sku, "qty" : i.qty, "price" : i.price } ), [] ),
+			"createdAt" : q.created_at[ 1 ],
+			"updatedAt" : q.updated_at[ 1 ]
+		}
+	}
+
+	struct function create( required struct order ){
+		var id = 0
+		// One transaction: the order and its items are saved together or not at all.
+		// It also pins one connection, which IDENTITY_VAL_LOCAL() needs on Derby.
+		transaction {
+			var now = now()
+			queryExecute(
+				"INSERT INTO orders ( customer, email, status, total_amount, created_at, updated_at ) VALUES ( ?, ?, ?, ?, ?, ? )",
+				[
+					order.customer,
+					order.email,
+					order.status ?: "new",
+					computeTotal( order.items ),
+					{ value : now, sqltype : "timestamp" },
+					{ value : now, sqltype : "timestamp" }
+				],
+				{ result : "r" }
+			)
+			// Databases that return generated keys fill r.generatedKey. Derby does not, so ask it directly.
+			id = r.keyExists( "generatedKey" )
+				? r.generatedKey
+				: queryExecute( "SELECT IDENTITY_VAL_LOCAL() AS id FROM SYSIBM.SYSDUMMY1" ).id[ 1 ]
+			insertItems( id, order.items )
+		}
+		return get( id )
+	}
+
+	struct function update( required numeric id, required struct order ){
+		get( id ) // 404 if it does not exist
+		transaction {
+			queryExecute(
+				"UPDATE orders SET customer = ?, email = ?, status = ?, total_amount = ?, updated_at = ? WHERE id = ?",
+				[
+					order.customer,
+					order.email,
+					order.status ?: "new",
+					computeTotal( order.items ),
+					{ value : now(), sqltype : "timestamp" },
+					id
+				]
+			)
+			queryExecute( "DELETE FROM order_items WHERE order_id = ?", [ id ] )
+			insertItems( id, order.items )
+		}
+		return get( id )
+	}
+
+	void function delete( required numeric id ){
+		get( id )
+		transaction {
+			queryExecute( "DELETE FROM order_items WHERE order_id = ?", [ id ] )
+			queryExecute( "DELETE FROM orders WHERE id = ?", [ id ] )
+		}
+	}
+
+	/**
+	 * Totals by status, used by the nightly report.
+	 */
+	array function totalsByStatus(){
+		return queryExecute(
+			"SELECT status, COUNT(*) AS orders, SUM(total_amount) AS amount FROM orders GROUP BY status ORDER BY status"
+		).reduce( ( all, r ) => all.append( { "status" : r.status, "orders" : r.orders, "amount" : r.amount } ), [] )
+	}
+
+	private numeric function computeTotal( required array items ){
+		return items.reduce( ( sum, item ) => sum + ( item.qty * item.price ), 0 )
+	}
+
+	private void function insertItems( required numeric orderId, required array items ){
+		items.each( ( item ) => {
+			queryExecute(
+				"INSERT INTO order_items ( order_id, sku, qty, price ) VALUES ( ?, ?, ?, ? )",
+				[ orderId, item.sku, item.qty, item.price ]
+			)
+		} )
+	}
+
+}

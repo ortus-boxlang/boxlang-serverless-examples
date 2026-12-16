@@ -1,0 +1,10 @@
+/**
+ * Default handler: runs for any path with no handler under handlers/.
+ */
+class {
+
+	function run( event, context, response ){
+		throw( type = "NotFound", message = "No such route" )
+	}
+
+}

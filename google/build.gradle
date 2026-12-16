@@ -1,0 +1,353 @@
+plugins {
+    id 'java'
+	// For source code formatting
+	id "com.diffplug.spotless" version "8.12.0"
+    // Download task
+    id "de.undercouch.download" version "5.7.0"
+	// Shadow
+	id "com.gradleup.shadow" version "9.4.1"
+}
+
+/**
+ * Project Properties
+ */
+ext {
+	buildID = System.getenv( 'BUILD_ID' ) ?: '0'
+	branch = System.getenv( 'BRANCH' ) ?: 'development'
+}
+
+if ( branch == 'development' ) {
+    // If the branch is 'development', ensure the version ends with '-snapshot'
+    // This replaces any existing prerelease identifier with '-snapshot'
+    version = version.contains('-') ? version.replaceAll(/-.*/, '-snapshot') : "${version}-snapshot"
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+/**
+ * Separate configuration for the GCF Java Function Invoker used only during
+ * local development. Keeping it isolated means the invoker JAR is never
+ * mixed into the compile, test, or shadow-JAR classpaths.
+ */
+configurations {
+    invoker
+}
+
+dependencies {
+	// Includes BoxLang + SLF4J + GCF
+	implementation 'io.boxlang:boxlang-google-functions:' + boxlangVersion
+
+    // Use only one SLF4J implementation to avoid warnings
+	testImplementation( 'org.slf4j:slf4j-nop:2.0.17' ) {
+		// Exclude to avoid conflicts with BoxLang's SLF4J binding
+		exclude group: 'org.slf4j', module: 'slf4j-api'
+	}
+	// GCF Java Function Invoker — local dev server only, not on any compile/test/runtime path
+	invoker 'com.google.cloud.functions.invoker:java-function-invoker:2.0.1'
+
+	// GCF API — needed for MockHttpRequest/MockHttpResponse to compile against the interfaces
+	testImplementation 'com.google.cloud.functions:functions-framework-api:2.0.1'
+	// Jackson for JSON parsing in local testing
+	testImplementation 'com.fasterxml.jackson.core:jackson-databind:2.17.+'
+
+	// Testing Frameworks
+    testImplementation "org.junit.jupiter:junit-jupiter:6.+"
+	testImplementation "org.mockito:mockito-core:5.+"
+	testImplementation "com.google.truth:truth:1.+"
+	// Explicitly declare the JUnit platform launcher (to avoid deprecation)
+    testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+}
+
+java {
+	sourceCompatibility = JavaVersion.toVersion( jdkVersion )
+	targetCompatibility = JavaVersion.toVersion( jdkVersion )
+}
+
+compileJava {
+	// Compiler Options
+	options.incremental = true
+	options.encoding = 'UTF-8'
+	options.debug = true
+}
+
+compileTestJava {
+	dependsOn 'syncOrders'
+}
+
+test {
+	dependsOn 'stageRoot'
+	// The runtime classes are cached on disk; start tests clean so edits always show
+	doFirst { delete '/tmp/classes' }
+	// Run from the staged root so user-dir matches the deployed package: modules and boxlang.json resolve the same way
+	workingDir = layout.buildDirectory.dir( 'function-root' ).get().asFile
+	environment 'DEBUG_ERRORS', 'true'
+	environment 'BOXLANG_GCP_ROOT', layout.buildDirectory.dir( 'function-root' ).get().asFile.absolutePath
+    useJUnitPlatform()
+    testLogging {
+		showStandardStreams = true
+	}
+}
+
+jar {
+    archiveVersion =  "${version}"
+ 	manifest {
+	   attributes 'Description': 'My BoxLang Google Cloud Function Runtime'
+    }
+}
+shadowJar {
+	mergeServiceFiles()
+    destinationDirectory = file( "build/distributions" )
+}
+
+/**
+ * The Orders API lives once in ../orders and is copied in before anything runs.
+ * This is the whole "lift and shift": the same BoxLang code, a different starter shell.
+ */
+task syncOrdersMain( type: Copy ) {
+	description = 'Copies the shared Orders API handlers and models into src/main/bx'
+	from '../orders/src/main/bx'
+	into 'src/main/bx'
+}
+
+task syncOrdersTests( type: Copy ) {
+	description = 'Copies the shared Orders API contract test into src/test/java'
+	from '../orders/src/test/java'
+	into 'src/test/java'
+}
+
+task syncOrders {
+	description = 'Syncs everything shared from ../orders'
+	dependsOn syncOrdersMain, syncOrdersTests
+}
+
+/**
+ * Stage exactly what gets deployed (handlers, boxlang.json, boxlang_modules) so tests and local runs execute
+ * against the real layout, not a lookalike.
+ */
+task stageRoot( type: Sync ) {
+	dependsOn 'generateManifest'
+	into layout.buildDirectory.dir( 'function-root' )
+	from( 'src/main/bx' )
+	from( 'src/resources/boxlang.json' )
+	from( 'src/resources/boxlang_modules/' ) { into 'boxlang_modules/' }
+}
+
+/**
+ * Generate manifest.json from src/main/bx/handlers/ so the runtime never has to
+ * scan the filesystem for routable handlers at cold start - it just reads this
+ * file. Regenerated automatically before packaging and before every local run,
+ * so it can never silently drift from what's actually in handlers/.
+ *
+ * Directory segments become route-key segments as-is, lowercased; only the leaf
+ * .bx filename is expected to be PascalCase. handlers/api/Test.bx -> "api/test".
+ */
+task generateManifest {
+	dependsOn 'syncOrders'
+	description = 'Generates manifest.json from src/main/bx/handlers/'
+
+	def handlersDir	= file( 'src/main/bx/handlers' )
+	def outputFile		= file( 'src/main/bx/manifest.json' )
+
+	inputs.files( fileTree( handlersDir ) { include '**/*.bx' } ).skipWhenEmpty( false )
+	outputs.file( outputFile )
+
+	doLast {
+		def handlers = [:]
+
+		def scan
+		scan = { File dir, String prefix ->
+			dir.eachFile { entry ->
+				if ( entry.isDirectory() ) {
+					def subPrefix = prefix ? "${prefix}/${entry.name.toLowerCase()}" : entry.name.toLowerCase()
+					scan( entry, subPrefix )
+				} else if ( entry.name.toLowerCase().endsWith( '.bx' ) ) {
+					def fileKey		= entry.name[ 0..-4 ].toLowerCase()
+					def routeKey	= prefix ? "${prefix}/${fileKey}" : fileKey
+					def relative	= handlersDir.toPath().relativize( entry.toPath() ).toString().replace( File.separator, '/' )
+					handlers[ routeKey ] = relative
+				}
+			}
+		}
+
+		if ( handlersDir.exists() ) {
+			scan( handlersDir, '' )
+		}
+
+		def handlersJson = handlers.collect { key, path ->
+			"\t\t\"${key}\": { \"file\": \"handlers/${path}\" }"
+		}.join( ",\n" )
+
+		outputFile.parentFile.mkdirs()
+		outputFile.text = """{
+	"manifestVersion": 1,
+	"generatedAt": "${java.time.Instant.now()}",
+	"generator": "boxlang-starter-google-functions-gradle",
+	"defaultHandler": { "file": "Lambda.bx", "method": "run" },
+	"handlers": {
+${handlersJson}
+	},
+	"reserved": ["Application.bx", "Lambda.bx"]
+}
+"""
+		println "📋 Generated manifest.json with ${handlers.size()} handler(s): ${handlers.keySet()}"
+	}
+}
+
+/**
+ * Build the Lambda zip file for deployment
+ */
+task buildLambdaZip( type: Zip ) {
+	dependsOn 'generateManifest'
+	archiveFileName = "${project.name}-${version}.zip"
+
+	// Add Lambda.bx to the root of the ZIP
+	from( 'src/main/bx' ) {
+		into ''
+	}
+
+	// Add boxlang.json to the root of the ZIP
+    from( 'src/resources/boxlang.json' ) {
+        into '' // Ensure it's placed in the root
+    }
+
+	// Add BoxLang Modules
+    from( 'src/resources/boxlang_modules/' ) {
+        into 'boxlang_modules/'
+    }
+
+	// Include dependencies inside the `lib/` folder
+	into( 'lib' ) {
+		// All the Jars in the src/test/resources/libs directory
+		from 'src/test/resources/libs'
+		from shadowJar.outputs.files
+	}
+}
+shadowJar.finalizedBy( buildLambdaZip )
+
+/**
+ * Run the Google Cloud Function locally using the official GCF Java Function
+ * Invoker. The invoker starts an HTTP server on the configured port and routes
+ * every request through FunctionRunner.
+ *
+ * Usage:
+ *   ./gradlew runFunction                    # use defaults from gradle.properties
+ *   ./gradlew runFunction -PtestPort=9090    # custom port
+ *   ./gradlew runFunction -PdebugMode=true   # enable BoxLang verbose logging
+ *   ./gradlew runFunction -PfunctionRoot=... # custom .bx root directory
+ */
+task runFunction( type: JavaExec, dependsOn: [ shadowJar, generateManifest, 'stageRoot' ] ) {
+    group = "application"
+    description = "Run FunctionRunner locally via the GCF Java Function Invoker"
+
+    // Only the invoker JAR goes on the JVM classpath; the shadow JAR is
+    // passed to the invoker via --classpath so it is loaded in a child
+    // classloader (matching the actual GCF deployment model).
+    classpath = configurations.invoker
+    mainClass  = "com.google.cloud.functions.invoker.runner.Invoker"
+
+    // Default to src/main/bx where the .bx handlers live.
+    // Override with -PfunctionRoot=<path> to point at a different directory.
+    def bxRoot = ( project.findProperty( 'functionRoot' ) ?: file( 'build/function-root' ).absolutePath ).toString()
+    // Modules resolve from the working directory, exactly like the deployed ZIP root
+    workingDir = bxRoot
+
+    environment 'BOXLANG_GCP_ROOT',      bxRoot
+    environment 'BOXLANG_GCP_DEBUGMODE', ( project.findProperty( 'debugMode' ) ?: 'false' ).toString()
+
+    // Resolve the shadow JAR path inside doFirst so it runs after shadowJar
+    // has finished writing its output.
+    doFirst {
+        args '--classpath', shadowJar.outputs.files.asPath,
+             '--target',    'ortus.boxlang.runtime.gcp.FunctionRunner',
+             '--port',      ( project.findProperty( 'testPort' ) ?: '9099' ).toString()
+
+        println ""
+        println "================================================================"
+        println " BoxLang GCF Function Invoker"
+        println " Listening on  : http://localhost:${project.findProperty( 'testPort' ) ?: '9099'}"
+        println " Function root : ${bxRoot}"
+        println " Debug mode    : ${project.findProperty( 'debugMode' ) ?: 'false'}"
+        println " Press Ctrl+C to stop."
+        println "================================================================"
+        println ""
+    }
+}
+
+/**
+ * Download the BoxLang Google Functions runtime JAR from the Ortus S3 bucket.
+ */
+task downloadBoxLang( type: Download ) {
+	dependsOn( 'processTestResources' )
+	// Create the destination directory
+	doFirst {
+		file( "src/resources/libs" ).mkdirs()
+	}
+
+    // Configure the URL of the file to download
+	src "https://s3.amazonaws.com/downloads.ortussolutions.com/ortussolutions/boxlang-runtimes/boxlang-google-functions/${boxlangVersion}/boxlang-google-functions-${boxlangVersion}.jar"
+
+	// Specify the destination directory for the downloaded file
+    dest "src/resources/libs/boxlang-google-functions-${boxlangVersion}.jar"
+    overwrite true
+    onlyIfModified false
+}
+
+/**
+ * Project Wide Helper function
+ * This is not a task, but a reusable UDF
+ */
+project.ext.bumpVersion = { boolean major = false, boolean minor = false, boolean patch = false ->
+
+	def propertiesFile = file( './gradle.properties' );
+	def properties = new Properties();
+
+	properties.load( propertiesFile.newDataInputStream() )
+	def versionTarget = major ? 0 : minor ? 1 : 2
+
+	def currentVersion = properties.getProperty( 'version' )
+	def versionParts = currentVersion.split( '\\.' )
+	def newPathVersion = versionParts[ versionTarget ].toInteger() + 1
+	def newVersion = '';
+
+	if( patch ){
+		newVersion = "${versionParts[ 0 ]}.${versionParts[ 1 ]}.${newPathVersion}"
+	} else if( minor ){
+		newVersion = "${versionParts[ 0 ]}.${newPathVersion}.0"
+	} else if( major ){
+		newVersion = "${newPathVersion}.0.0"
+	}
+
+	properties.setProperty( 'version', newVersion )
+	properties.store( propertiesFile.newWriter(), null )
+
+	println "Bumped version from ${currentVersion} to ${newVersion}"
+}
+/**
+ * Bump the major version number
+ */
+task bumpMajorVersion {
+	doLast{
+		bumpVersion( true )
+	}
+}
+
+/**
+ * Bump the minor version number
+ */
+task bumpMinorVersion {
+	doLast{
+		bumpVersion( false, true )
+	}
+}
+
+/**
+ * Bump the patch version number
+ */
+task bumpPatchVersion {
+	doLast{
+		bumpVersion( false, false, true )
+	}
+}
